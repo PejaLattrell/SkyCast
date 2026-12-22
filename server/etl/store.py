@@ -1,53 +1,45 @@
-"""
-ETL Step 3 — Store
-Upserts city metadata and inserts a new weather snapshot into Supabase.
-Also prunes snapshots older than 24 hours to keep the table compact.
-"""
-import logging
+"""ETL step 3, store: write snapshots to Supabase and prune old ones."""
+from __future__ import annotations
+
 from datetime import datetime, timedelta, timezone
 
-from db.client import supabase
-
-logger = logging.getLogger(__name__)
+from db.client import run_query
 
 
-def upsert_city(name: str, country: str, latitude: float, longitude: float) -> None:
+def snapshot_key(place_id: int) -> str:
     """
-    Insert a city row if it doesn't exist, or update coords/country if it does.
-    Uses Supabase upsert on the unique `name` column.
+    Storage key for a place. City names are not unique (there are dozens of
+    Springfields), so snapshots are keyed by GeoNames id.
     """
-    supabase.table("cities").upsert(
-        {
-            "name":      name,
-            "country":   country,
-            "latitude":  latitude,
-            "longitude": longitude,
-        },
-        on_conflict="name",
-    ).execute()
+    return f"geo:{place_id}"
 
 
-def insert_snapshot(city_name: str, weather_data: dict) -> None:
-    """
-    Insert a new weather snapshot row for the given city.
-    weather_data is the fully-transformed WeatherData dict.
-    """
-    supabase.table("weather_snapshots").insert(
-        {
-            "city_name":    city_name,
-            "fetched_at":   datetime.now(timezone.utc).isoformat(),
-            "weather_data": weather_data,
-        }
-    ).execute()
-    logger.info("Snapshot stored for %s", city_name)
+def store_snapshot(payload: dict) -> None:
+    place = payload["place"]
+    key = snapshot_key(place["id"])
+    run_query(
+        lambda db: db.table("cities").upsert(
+            {
+                "name": key,
+                "country": place["country"],
+                "latitude": place["latitude"],
+                "longitude": place["longitude"],
+            },
+            on_conflict="name",
+        )
+    )
+    run_query(
+        lambda db: db.table("weather_snapshots").insert(
+            {
+                "city_name": key,
+                "fetched_at": payload["fetchedAt"],
+                "weather_data": payload,
+            }
+        )
+    )
 
 
-def prune_old_snapshots(city_name: str, keep_hours: int = 24) -> None:
-    """
-    Delete snapshots older than `keep_hours` hours for the given city.
-    Keeps the table from growing indefinitely.
-    """
+def prune_old_snapshots(keep_hours: int = 24) -> None:
+    """Delete every snapshot older than `keep_hours`, whichever city it is for."""
     cutoff = (datetime.now(timezone.utc) - timedelta(hours=keep_hours)).isoformat()
-    supabase.table("weather_snapshots").delete().eq(
-        "city_name", city_name
-    ).lt("fetched_at", cutoff).execute()
+    run_query(lambda db: db.table("weather_snapshots").delete().lt("fetched_at", cutoff))

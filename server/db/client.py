@@ -1,53 +1,40 @@
 """
-Supabase client singleton.
-All DB reads/writes go through the `supabase` instance exported here.
+Supabase access.
+
+The Supabase client is synchronous and its HTTP/2 connection is not safe to share
+between threads, so every call goes through `run_query`, which holds a lock.
+Async callers should wrap these helpers in `asyncio.to_thread`.
 """
-from supabase import create_client, Client
-from config import SUPABASE_URL, SUPABASE_KEY
+from __future__ import annotations
 
-# Single client instance reused across the app lifetime
-supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
+import threading
+from functools import lru_cache
+from typing import Any, Callable
+
+from supabase import Client, create_client
+
+from config import SUPABASE_KEY, SUPABASE_URL
+
+_lock = threading.Lock()
 
 
-# ── Read helpers ──────────────────────────────────────────────
+@lru_cache(maxsize=1)
+def _client() -> Client:
+    return create_client(SUPABASE_URL, SUPABASE_KEY)
 
-def get_latest_snapshot(city_name: str) -> dict | None:
-    """
-    Return the most-recent weather_data JSON for the given city,
-    or None if no snapshot exists yet.
-    """
-    result = (
-        supabase.table("weather_snapshots")
-        .select("weather_data, fetched_at")
-        .eq("city_name", city_name)
+
+def run_query(build: Callable[[Client], Any]) -> Any:
+    with _lock:
+        return build(_client()).execute()
+
+
+def get_latest_snapshot(key: str) -> dict | None:
+    """Return the most recent weather payload stored under `key`, or None."""
+    result = run_query(
+        lambda db: db.table("weather_snapshots")
+        .select("weather_data")
+        .eq("city_name", key)
         .order("fetched_at", desc=True)
         .limit(1)
-        .execute()
     )
-    if result.data:
-        return result.data[0]["weather_data"]
-    return None
-
-
-def get_featured_snapshots(city_names: list[str]) -> list[dict]:
-    """
-    Return the latest snapshot for each of the given city names.
-    Cities with no snapshot are silently skipped.
-    """
-    results = []
-    for city in city_names:
-        snapshot = get_latest_snapshot(city)
-        if snapshot:
-            results.append(snapshot)
-    return results
-
-
-def get_all_cached_city_names() -> list[str]:
-    """Return names of all cities that have at least one snapshot."""
-    result = (
-        supabase.table("cities")
-        .select("name")
-        .order("name")
-        .execute()
-    )
-    return [row["name"] for row in result.data]
+    return result.data[0]["weather_data"] if result.data else None

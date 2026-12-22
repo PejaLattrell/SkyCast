@@ -1,84 +1,74 @@
-"""
-ETL Step 4 — Pipeline
-Orchestrates Fetch → Transform → Store for one city or all default cities.
-"""
+"""ETL orchestration: fetch → transform → store."""
 from __future__ import annotations
 
 import asyncio
 import logging
 
 from config import DEFAULT_CITIES
-from etl.fetch import geocode_city, fetch_forecast, fetch_air_quality
+from etl.fetch import fetch_air_quality, fetch_forecast, find_place_by_id, find_place_by_name
+from etl.store import prune_old_snapshots, store_snapshot
 from etl.transform import transform
-from etl.store import upsert_city, insert_snapshot, prune_old_snapshots
 
 logger = logging.getLogger(__name__)
 
+# Places never move, so geocoding results are kept for the life of the process.
+_places: dict[int | str, dict] = {}
+_PLACE_CACHE_LIMIT = 2000
 
-async def run_pipeline_for_city(city_name: str) -> dict | None:
+
+async def resolve_place(*, city: str | None = None, place_id: int | None = None) -> dict | None:
+    """Resolve a GeoNames id or a city name to a place. The id wins if both are given."""
+    cache_key = place_id if place_id is not None else (city or "").strip().casefold()
+    if cache_key in _places:
+        return _places[cache_key]
+
+    if place_id is not None:
+        place = await find_place_by_id(place_id)
+    else:
+        place = await find_place_by_name(cache_key)
+
+    if place:
+        if len(_places) >= _PLACE_CACHE_LIMIT:
+            _places.clear()
+        _places[cache_key] = place
+    return place
+
+
+async def run_pipeline(place: dict) -> dict:
     """
-    Run the full ETL pipeline for a single city name.
-
-    1. Geocode city name → lat/lon + country
-    2. Fetch Open-Meteo forecast
-    3. Transform raw data → WeatherData shape
-    4. Upsert city + insert snapshot in Supabase
-    5. Prune snapshots older than 24 h
-
-    Returns the transformed WeatherData dict, or None on failure.
+    Fetch fresh weather for a place and store it. Fetch errors propagate;
+    a failed database write is logged and the fresh data is still returned.
     """
-    logger.info("ETL start: %s", city_name)
-
-    # Step 1 — Geocode
-    geo = await geocode_city(city_name)
-    if not geo:
-        logger.warning("Geocoding failed for city: %s", city_name)
-        return None
-
-    # Step 2 — Fetch forecast + air quality concurrently
+    raw, air = await asyncio.gather(
+        fetch_forecast(place["latitude"], place["longitude"]),
+        fetch_air_quality(place["latitude"], place["longitude"]),
+    )
+    payload = transform(raw, place, air)
     try:
-        raw, aq_raw = await asyncio.gather(
-            fetch_forecast(geo["latitude"], geo["longitude"]),
-            fetch_air_quality(geo["latitude"], geo["longitude"]),
-        )
-    except Exception as exc:
-        logger.error("Forecast fetch failed for %s: %s", city_name, exc)
-        return None
+        await asyncio.to_thread(store_snapshot, payload)
+    except Exception:
+        logger.exception("Could not store snapshot for %s", place["name"])
+    return payload
 
-    # Step 3 — Transform
+
+async def _refresh(city: str) -> None:
+    place = await resolve_place(city=city)
+    if place is None:
+        raise LookupError(f"No place called {city!r}")
+    await run_pipeline(place)
+
+
+async def refresh_default_cities() -> None:
+    """Runs on startup and every REFRESH_INTERVAL_MINUTES."""
+    results = await asyncio.gather(
+        *(_refresh(city) for city in DEFAULT_CITIES), return_exceptions=True
+    )
+    for city, result in zip(DEFAULT_CITIES, results):
+        if isinstance(result, Exception):
+            logger.error("Refresh failed for %s: %r", city, result)
     try:
-        weather_data = transform(raw, geo["name"], geo["country"], aq_raw)
-    except Exception as exc:
-        logger.error("Transform failed for %s: %s", city_name, exc)
-        return None
-
-    # Step 4 — Store
-    try:
-        upsert_city(geo["name"], geo["country"], geo["latitude"], geo["longitude"])
-        insert_snapshot(geo["name"], weather_data)
-    except Exception as exc:
-        logger.error("DB write failed for %s: %s", city_name, exc)
-        # Still return data even if DB write fails (degraded mode)
-        return weather_data
-
-    # Step 5 — Prune
-    try:
-        prune_old_snapshots(geo["name"])
-    except Exception as exc:
-        logger.warning("Prune failed for %s: %s", city_name, exc)
-
-    logger.info("ETL complete: %s → %s°C, %s", city_name, weather_data["current"]["temp"], weather_data["current"]["conditionText"])
-    return weather_data
-
-
-async def run_pipeline_for_all_cities() -> None:
-    """
-    Run the ETL pipeline for all DEFAULT_CITIES concurrently.
-    Called on server startup and every REFRESH_INTERVAL_MINUTES thereafter.
-    """
-    logger.info("Running ETL for %d cities: %s", len(DEFAULT_CITIES), DEFAULT_CITIES)
-    tasks = [run_pipeline_for_city(city) for city in DEFAULT_CITIES]
-    results = await asyncio.gather(*tasks, return_exceptions=True)
-
-    success = sum(1 for r in results if isinstance(r, dict))
-    logger.info("ETL batch complete: %d/%d cities succeeded", success, len(DEFAULT_CITIES))
+        await asyncio.to_thread(prune_old_snapshots)
+    except Exception:
+        logger.exception("Could not prune old snapshots")
+    ok = sum(not isinstance(r, BaseException) for r in results)
+    logger.info("Refreshed %d of %d cities", ok, len(DEFAULT_CITIES))

@@ -1,85 +1,83 @@
-"""
-ETL Step 1 — Fetch
-Calls Open-Meteo Geocoding API, Forecast API, and Air Quality API using async httpx.
-"""
+"""ETL step 1, fetch: Open-Meteo geocoding, forecast and air quality."""
 from __future__ import annotations
 
+import logging
+
 import httpx
+
 from config import (
-    OPEN_METEO_GEOCODING_URL,
-    OPEN_METEO_FORECAST_URL,
-    OPEN_METEO_AIR_QUALITY_URL,
-    OPEN_METEO_CURRENT_FIELDS,
-    OPEN_METEO_HOURLY_FIELDS,
-    OPEN_METEO_DAILY_FIELDS,
+    AIR_QUALITY_URL,
+    CURRENT_FIELDS,
+    DAILY_FIELDS,
+    FORECAST_URL,
+    GEOCODING_GET_URL,
+    GEOCODING_SEARCH_URL,
+    HOURLY_FIELDS,
 )
 
-
-async def geocode_city(city_name: str) -> dict | None:
-    """
-    Resolve a city name to { name, country, latitude, longitude }
-    using the Open-Meteo Geocoding API (free, no key required).
-
-    Returns None if the city is not found.
-    """
-    params = {"name": city_name, "count": 1, "language": "en", "format": "json"}
-
-    async with httpx.AsyncClient(timeout=10.0) as client:
-        response = await client.get(OPEN_METEO_GEOCODING_URL, params=params)
-        response.raise_for_status()
-        data = response.json()
-
-    results = data.get("results")
-    if not results:
-        return None
-
-    top = results[0]
-    return {
-        "name": top.get("name", city_name),
-        "country": top.get("country", ""),
-        "latitude": top["latitude"],
-        "longitude": top["longitude"],
-    }
+logger = logging.getLogger(__name__)
 
 
-async def fetch_forecast(latitude: float, longitude: float) -> dict:
-    """
-    Fetch current + hourly + daily forecast from Open-Meteo.
-    Returns raw API JSON (no transformation yet).
-    """
-    params = {
-        "latitude": latitude,
-        "longitude": longitude,
-        "current": OPEN_METEO_CURRENT_FIELDS,
-        "hourly": OPEN_METEO_HOURLY_FIELDS,
-        "daily": OPEN_METEO_DAILY_FIELDS,
-        "timezone": "auto",
-        "forecast_days": 7,
-    }
-
-    async with httpx.AsyncClient(timeout=15.0) as client:
-        response = await client.get(OPEN_METEO_FORECAST_URL, params=params)
+async def _get_json(url: str, params: dict) -> dict:
+    async with httpx.AsyncClient(timeout=12.0) as client:
+        response = await client.get(url, params=params)
         response.raise_for_status()
         return response.json()
 
 
-async def fetch_air_quality(latitude: float, longitude: float) -> dict:
-    """
-    Fetch current European AQI and PM2.5 from the Open-Meteo Air Quality API.
-    Returns a dict with 'european_aqi' and 'pm2_5' keys, or empty dict on failure.
-    The Air Quality API is free and requires no API key.
-    """
-    params = {
-        "latitude":  latitude,
-        "longitude": longitude,
-        "current":   "european_aqi,pm2_5",
-        "timezone":  "auto",
+def _to_place(raw: dict) -> dict:
+    return {
+        "id": raw["id"],
+        "name": raw["name"],
+        "region": raw.get("admin1"),
+        "country": raw.get("country", ""),
+        "latitude": raw["latitude"],
+        "longitude": raw["longitude"],
     }
+
+
+async def find_place_by_name(name: str) -> dict | None:
+    """Best geocoding match for a city name, or None if nothing matches."""
+    data = await _get_json(
+        GEOCODING_SEARCH_URL,
+        {"name": name, "count": 1, "language": "en", "format": "json"},
+    )
+    results = data.get("results")
+    return _to_place(results[0]) if results else None
+
+
+async def find_place_by_id(place_id: int) -> dict | None:
+    """Look up a place by its GeoNames id, or None if the id is unknown."""
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(OPEN_METEO_AIR_QUALITY_URL, params=params)
-            response.raise_for_status()
-            return response.json()
-    except Exception:
-        # Air quality is non-critical — return empty on any failure
-        return {}
+        return _to_place(await _get_json(GEOCODING_GET_URL, {"id": place_id}))
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code in (400, 404):
+            return None
+        raise
+
+
+async def fetch_forecast(latitude: float, longitude: float) -> dict:
+    return await _get_json(
+        FORECAST_URL,
+        {
+            "latitude": latitude,
+            "longitude": longitude,
+            "current": CURRENT_FIELDS,
+            "hourly": HOURLY_FIELDS,
+            "daily": DAILY_FIELDS,
+            "timezone": "auto",
+            "forecast_days": 7,
+        },
+    )
+
+
+async def fetch_air_quality(latitude: float, longitude: float) -> dict | None:
+    """Air quality is optional: return None rather than failing the whole fetch."""
+    try:
+        return await _get_json(
+            AIR_QUALITY_URL,
+            {"latitude": latitude, "longitude": longitude, "current": "european_aqi,pm2_5"},
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("Air quality unavailable: %s", exc)
+        return None

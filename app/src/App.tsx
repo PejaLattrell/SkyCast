@@ -1,70 +1,67 @@
-import { Routes, Route, useLocation } from 'react-router';
-import { AnimatePresence, motion } from 'framer-motion';
-import NavigationBar from '@/components/NavigationBar';
-import Footer from '@/components/Footer';
-import Explore from '@/pages/Explore';
-import LiveWeather from '@/pages/LiveWeather';
-import Forecast from '@/pages/Forecast';
-import { useWeatherStore } from '@/store/useWeatherStore';
+import { useEffect } from 'react';
+import { useNow } from '@/components/useNow';
+import { sunPosition } from '@/lib/astro';
+import { DEFAULT_PLACE } from '@/lib/places';
+import Conditions from '@/sections/Conditions';
+import Footer from '@/sections/Footer';
+import Hero from '@/sections/Hero';
+import Week from '@/sections/Week';
+import World from '@/sections/World';
+import { useWeather } from '@/store';
 
-const pageVariants = {
-  initial: { opacity: 0, y: 12 },
-  animate: { opacity: 1, y: 0 },
-  exit: { opacity: 0, y: -12 },
-};
-
-function AnimatedPage({ children }: { children: React.ReactNode }) {
-  return (
-    <motion.div
-      variants={pageVariants}
-      initial="initial"
-      animate="animate"
-      exit="exit"
-      transition={{ duration: 0.35, ease: [0.4, 0, 0.2, 1] }}
-    >
-      {children}
-    </motion.div>
-  );
-}
+const REFRESH_MS = 10 * 60_000;
 
 export default function App() {
-  const location = useLocation();
-  const { weatherData } = useWeatherStore();
-  
-  const isNight = location.pathname === '/live' && weatherData.current.isNight;
+  const now = useNow();
+  const place = useWeather((s) => s.place);
+  const weather = useWeather((s) => s.weather);
+  // The page turns dark when the sun has set in the city being shown.
+  const dark = sunPosition(now, place.latitude, place.longitude).altitude < -3;
+
+  useEffect(() => {
+    const { start } = useWeather.getState();
+    void start();
+    const onPopState = () => {
+      if (window.location.search || !window.location.hash) void start();
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  useEffect(() => {
+    const refreshIfOld = () => {
+      const { weather: shown, refresh } = useWeather.getState();
+      if (!document.hidden && shown && Date.now() - shown.fetchedAt > REFRESH_MS) void refresh();
+    };
+    const timer = setInterval(refreshIfOld, 60_000);
+    document.addEventListener('visibilitychange', refreshIfOld);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', refreshIfOld);
+    };
+  }, []);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = dark ? 'night' : 'day';
+  }, [dark]);
+
+  useEffect(() => {
+    document.title = place === DEFAULT_PLACE && !weather ? 'SkyCast' : `${place.name} weather | SkyCast`;
+  }, [place, weather]);
 
   return (
-    <div className={`min-h-screen transition-colors duration-500 ${isNight ? 'bg-[#1A1828]' : 'bg-cream'}`}>
-      <NavigationBar />
-      <AnimatePresence mode="wait">
-        <Routes location={location} key={location.pathname}>
-          <Route
-            path="/"
-            element={
-              <AnimatedPage>
-                <Explore />
-              </AnimatedPage>
-            }
-          />
-          <Route
-            path="/live"
-            element={
-              <AnimatedPage>
-                <LiveWeather />
-              </AnimatedPage>
-            }
-          />
-          <Route
-            path="/forecast"
-            element={
-              <AnimatedPage>
-                <Forecast />
-              </AnimatedPage>
-            }
-          />
-        </Routes>
-      </AnimatePresence>
+    <>
+      <main>
+        <Hero now={now} />
+        {weather && (
+          <>
+            <Week key={`week-${place.id ?? place.name}`} weather={weather} now={now} />
+            <Conditions weather={weather} now={now} />
+          </>
+        )}
+        <World now={now} />
+      </main>
       <Footer />
-    </div>
+    </>
   );
 }
